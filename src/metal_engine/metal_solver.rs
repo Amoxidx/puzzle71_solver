@@ -83,6 +83,9 @@ pub struct MetalSolver {
 pub struct DispatchOutcome {
     pub found_key: Option<u128>,
     pub gpu_duration: Duration,
+    /// `false` when the command buffer did not complete but still reported a candidate. Such a
+    /// candidate must be checked like any other, and the sub-range never counts as done.
+    pub completed: bool,
 }
 
 impl MetalSolver {
@@ -337,32 +340,113 @@ impl MetalSolver {
         command_buffer.waitUntilCompleted();
         let gpu_duration = gpu_started.elapsed();
 
-        if command_buffer.status() != MTLCommandBufferStatus::Completed {
-            return Err(format!(
-                "Metal command buffer did not complete successfully: {:?} ({:?})",
-                command_buffer.status(),
-                command_buffer.error()
-            ));
-        }
+        let completed = command_buffer.status() == MTLCommandBufferStatus::Completed;
 
         // SAFETY: This shared buffer was allocated with exactly `FoundResult` bytes, Metal has
-        // completed, and Metal shared-buffer storage is suitably aligned for the POD result type.
+        // finished (completed or aborted), and Metal shared-buffer storage is suitably aligned for the POD result type.
         let result_ptr = result_buffer.contents().cast::<FoundResult>().as_ptr();
         let result = unsafe { *result_ptr };
 
-        if result.found_flag != 0 {
-            let found_key = start_key
-                + (result.found_thread_id as u128) * (step_count as u128)
-                + (result.found_step_idx as u128);
-            Ok(DispatchOutcome {
-                found_key: Some(found_key),
-                gpu_duration,
-            })
-        } else {
-            Ok(DispatchOutcome {
-                found_key: None,
-                gpu_duration,
-            })
-        }
+        finish_dispatch(
+            completed,
+            || {
+                format!(
+                    "Metal command buffer did not complete successfully: {:?} ({:?})",
+                    command_buffer.status(),
+                    command_buffer.error()
+                )
+            },
+            result,
+            start_key,
+            step_count,
+            gpu_duration,
+        )
+    }
+}
+
+/// Turns the result buffer into an outcome. The hit flag is honored even when the command
+/// buffer did not complete: a candidate is never dropped, and an incomplete job without a
+/// candidate stays an error (its sub-range is not done).
+fn finish_dispatch(
+    completed: bool,
+    describe_failure: impl FnOnce() -> String,
+    result: FoundResult,
+    start_key: u128,
+    step_count: u32,
+    gpu_duration: Duration,
+) -> Result<DispatchOutcome, String> {
+    if result.found_flag != 0 {
+        let found_key = start_key
+            + (result.found_thread_id as u128) * (step_count as u128)
+            + (result.found_step_idx as u128);
+        return Ok(DispatchOutcome {
+            found_key: Some(found_key),
+            gpu_duration,
+            completed,
+        });
+    }
+    if !completed {
+        return Err(describe_failure());
+    }
+    Ok(DispatchOutcome {
+        found_key: None,
+        gpu_duration,
+        completed: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HIT: FoundResult = FoundResult {
+        found_flag: 1,
+        found_thread_id: 3,
+        found_step_idx: 5,
+    };
+
+    #[test]
+    fn completed_job_with_flag_returns_the_candidate() {
+        let outcome =
+            finish_dispatch(true, || unreachable!(), HIT, 1000, 128, Duration::ZERO).unwrap();
+        assert_eq!(outcome.found_key, Some(1000 + 3 * 128 + 5));
+        assert!(outcome.completed);
+    }
+
+    #[test]
+    fn aborted_job_with_flag_still_returns_the_candidate_marked_incomplete() {
+        let outcome =
+            finish_dispatch(false, || unreachable!(), HIT, 1000, 128, Duration::ZERO).unwrap();
+        assert_eq!(outcome.found_key, Some(1000 + 3 * 128 + 5));
+        assert!(!outcome.completed);
+    }
+
+    #[test]
+    fn aborted_job_without_flag_is_an_error() {
+        let error = finish_dispatch(
+            false,
+            || "aborted".to_string(),
+            FoundResult::default(),
+            0,
+            1,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(error, "aborted");
+    }
+
+    #[test]
+    fn completed_job_without_flag_is_a_plain_miss() {
+        let outcome = finish_dispatch(
+            true,
+            || unreachable!(),
+            FoundResult::default(),
+            0,
+            1,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(outcome.found_key, None);
+        assert!(outcome.completed);
     }
 }

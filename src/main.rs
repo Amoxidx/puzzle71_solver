@@ -14,10 +14,15 @@ use puzzle71_solver::hit_handler::{
     FOUND_KEY_FILENAME, VerifiedHit, recover_staged_hit, verify_candidate,
 };
 use puzzle71_solver::metal_engine::metal_solver::MetalSolver;
-use puzzle71_solver::power::controller::PowerGovernor;
+use puzzle71_solver::power::controller::{PowerGovernor, PowerMode};
 use puzzle71_solver::puzzle_config::{RANGE_MAX, RANGE_MIN, TARGET_ADDRESS, TARGET_HASH160};
+use puzzle71_solver::search::alert::{Alerter, REMINDER_MARKER_FILENAME, default_retry_schedule};
 use puzzle71_solver::search::block_progress::BlockProgress;
+use puzzle71_solver::search::block_scan::{
+    BlockHooks, BlockOutcome, BlockSpec, CandidateChecker, DispatchShape, NextShape, scan_block,
+};
 use puzzle71_solver::search::checkpoint::DEFAULT_CHECKPOINT_FILE;
+use puzzle71_solver::search::finalize::{FinalizeOps, finalize_session};
 use puzzle71_solver::search::profile::dispatch_profile;
 use puzzle71_solver::search::recheck::RecheckPlan;
 use puzzle71_solver::search::rng::select_random_block_start;
@@ -29,6 +34,7 @@ use puzzle71_solver::web::server::{
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -120,6 +126,8 @@ fn main() {
         libc::signal(libc::SIGINT, handle_sigint as *const () as usize);
         libc::signal(libc::SIGTERM, handle_sigint as *const () as usize);
     }
+
+    init_alerter();
 
     // Protect search progress and recovered claims before either path can write.
     let checkpoint_lock = acquire_search_lock(
@@ -277,149 +285,61 @@ fn main() {
         }
 
         let mut progress = BlockProgress::new(block_size).expect("validated block size");
+        let checker = CandidateChecker {
+            target_hash160: TARGET_HASH160,
+            verify: &verify_candidate,
+            evidence_dir: PathBuf::from("."),
+            rescan_workers: thread::available_parallelism().map_or(4, |n| n.get()),
+        };
+        let mut hooks = MainHooks {
+            shared_state: &shared_state,
+            governor: &mut governor,
+            checkpoint: &mut checkpoint,
+            total_keys_session: &mut total_keys_session,
+            active_runtime_session: &mut active_runtime_session,
+            runtime_before_session,
+            last_save_instant: &mut last_save_instant,
+            pause_checkpoint_saved: &mut pause_checkpoint_saved,
+            requested_mode: mode,
+            cycle_started: Instant::now(),
+        };
+        let outcome = scan_block(
+            &solver,
+            &checker,
+            &BlockSpec {
+                index: block_index,
+                start: block_start,
+            },
+            &mut progress,
+            &mut hooks,
+        );
+        match outcome {
+            BlockOutcome::Completed => {}
+            BlockOutcome::Hit(hit) => {
+                shared_state.is_running.store(false, Ordering::SeqCst);
+                *shared_state.hit.lock().unwrap() = Some(PublicHitStatus {
+                    bitcoin_address: hit.bitcoin_address().to_string(),
+                    saved_filename: String::new(),
+                    timestamp_unix: hit.timestamp_unix(),
+                    storage_pending: true,
+                });
 
-        while !progress.is_complete() && !SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
-            if !shared_state.is_running.load(Ordering::SeqCst) {
-                *shared_state.current_keys_per_sec.lock().unwrap() = 0.0;
-                if !pause_checkpoint_saved {
-                    if let Err(error) = persist_checkpoint(
-                        &mut checkpoint,
-                        runtime_before_session,
-                        active_runtime_session,
-                        &shared_state,
-                    ) {
-                        set_fatal_error(&shared_state, error);
-                        terminal_state = true;
-                        break 'search;
-                    }
-                    pause_checkpoint_saved = true;
-                }
-                thread::sleep(Duration::from_millis(100));
-                continue;
+                puzzle71_solver::safe_println!("\n  PUZZLE #71 MATCH VERIFIED AND CONFIRMED!");
+                puzzle71_solver::safe_println!("  Bitcoin Adresse:   {}", hit.bitcoin_address());
+                puzzle71_solver::safe_println!(
+                    "  Saving the verified hit locally with owner-only permissions..."
+                );
+                puzzle71_solver::safe_println!("  DO NOT UPLOAD OR SHARE THIS KEY!");
+                pending_hit = Some(hit);
+                terminal_state = true;
+                break 'search;
             }
-            pause_checkpoint_saved = false;
-
-            let requested_mode = *shared_state.mode.lock().unwrap();
-            governor.set_mode(requested_mode);
-            let profile = dispatch_profile(requested_mode);
-            let sub_keys = progress.remaining_keys().min(profile.batch_keys());
-            let thread_count = sub_keys.div_ceil(profile.steps as u128) as usize;
-            let curr_sub_start = block_start + progress.completed_keys();
-            let cycle_started = Instant::now();
-
-            let dispatch_result = solver.dispatch_exact(
-                curr_sub_start,
-                thread_count,
-                profile.steps,
-                sub_keys as usize,
-                &TARGET_HASH160,
-            );
-
-            match dispatch_result {
-                Ok(outcome) if outcome.found_key.is_some() => {
-                    let found_key = outcome.found_key.expect("checked above");
-                    // STOP ALL WORKERS IMMEDIATELY AND VERIFY
-                    println!(
-                        "\n\n=========================================================================================="
-                    );
-                    println!("  POTENTIAL MATCH DETECTED ON METAL GPU");
-                    println!(
-                        "  Halting search and initiating 100% independent pure-CPU re-verification..."
-                    );
-                    println!(
-                        "=========================================================================================="
-                    );
-
-                    match verify_candidate(found_key) {
-                        Ok(hit) => {
-                            shared_state.is_running.store(false, Ordering::SeqCst);
-                            *shared_state.hit.lock().unwrap() = Some(PublicHitStatus {
-                                bitcoin_address: hit.bitcoin_address().to_string(),
-                                saved_filename: String::new(),
-                                timestamp_unix: hit.timestamp_unix(),
-                                storage_pending: true,
-                            });
-
-                            println!("\n  PUZZLE #71 MATCH VERIFIED AND CONFIRMED!");
-                            println!("  Bitcoin Adresse:   {}", hit.bitcoin_address());
-                            println!(
-                                "  Saving the verified hit locally with owner-only permissions..."
-                            );
-                            println!("  DO NOT UPLOAD OR SHARE THIS KEY!");
-                            pending_hit = Some(hit);
-                            terminal_state = true;
-                            break 'search;
-                        }
-                        Err(e) => {
-                            set_fatal_error(
-                                &shared_state,
-                                format!("CPU re-verification failed for GPU candidate: {}", e),
-                            );
-                            terminal_state = true;
-                            break 'search;
-                        }
-                    }
-                }
-                Ok(outcome) => {
-                    progress
-                        .record_completed(sub_keys)
-                        .expect("exact Metal dispatch cannot overrun block");
-                    total_keys_session += sub_keys;
-
-                    let metrics = governor.update();
-                    let throttle_sleep = governor.required_idle_duration(outcome.gpu_duration);
-                    let throttle_started = Instant::now();
-                    if throttle_sleep > Duration::ZERO {
-                        thread::sleep(throttle_sleep);
-                    }
-                    let actual_throttle_sleep = throttle_started.elapsed();
-
-                    let cycle_elapsed = cycle_started.elapsed();
-                    active_runtime_session += cycle_elapsed;
-                    let current_rate = sub_keys as f64 / cycle_elapsed.as_secs_f64().max(0.001);
-                    let avg_rate =
-                        total_keys_session as f64 / active_runtime_session.as_secs_f64().max(0.001);
-
-                    *shared_state.current_keys_per_sec.lock().unwrap() = current_rate;
-                    *shared_state.avg_keys_per_sec.lock().unwrap() = avg_rate;
-                    *shared_state.estimated_package_power_watts.lock().unwrap() =
-                        metrics.package_power_watts;
-                    *shared_state.estimated_soc_temp_celsius.lock().unwrap() =
-                        metrics.soc_temp_celsius;
-                    *shared_state.process_cpu_load_pct.lock().unwrap() = metrics.cpu_load_pct;
-                    *shared_state.runtime_secs.lock().unwrap() =
-                        runtime_before_session + active_runtime_session.as_secs_f64();
-                    shared_state
-                        .publish_governor_duty(requested_mode, governor.target_duty_cycle());
-                    *shared_state.last_gpu_active_ms.lock().unwrap() =
-                        outcome.gpu_duration.as_secs_f64() * 1000.0;
-                    *shared_state.last_throttle_sleep_ms.lock().unwrap() =
-                        actual_throttle_sleep.as_secs_f64() * 1000.0;
-                }
-                Err(error) => {
-                    set_fatal_error(&shared_state, format!("Metal dispatch failed: {}", error));
-                    terminal_state = true;
-                    break 'search;
-                }
+            BlockOutcome::Fatal(error) => {
+                set_fatal_error(&shared_state, error);
+                terminal_state = true;
+                break 'search;
             }
-
-            if last_save_instant.elapsed() >= Duration::from_secs(10) {
-                if let Err(error) = persist_checkpoint(
-                    &mut checkpoint,
-                    runtime_before_session,
-                    active_runtime_session,
-                    &shared_state,
-                ) {
-                    set_fatal_error(&shared_state, error);
-                    terminal_state = true;
-                    break 'search;
-                }
-                last_save_instant = Instant::now();
-            }
-        }
-
-        if !progress.is_complete() {
-            break 'search;
+            BlockOutcome::Interrupted => break 'search,
         }
 
         // Commit only a completely processed block to durable coverage.
@@ -481,25 +401,16 @@ fn main() {
 
     shared_state.is_running.store(false, Ordering::SeqCst);
     *shared_state.current_keys_per_sec.lock().unwrap() = 0.0;
-    let final_checkpoint_saved = match persist_checkpoint(
-        &mut checkpoint,
-        runtime_before_session,
-        active_runtime_session,
-        &shared_state,
-    ) {
-        Ok(()) => true,
-        Err(error) => {
-            set_fatal_error(&shared_state, error);
-            false
-        }
-    };
-
-    if let Some(hit) = pending_hit {
-        let saved_path = wait_for_hit_persistence(hit, &shared_state);
-        if !SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
-            init_claim_service(&shared_state, saved_path);
-        }
-    }
+    // The verified hit is stored first, then the checkpoint, then the claim service starts.
+    let final_checkpoint_saved = finalize_session(
+        pending_hit,
+        &mut MainFinalize {
+            shared_state: &shared_state,
+            checkpoint: &mut checkpoint,
+            runtime_before_session,
+            active_runtime_session,
+        },
+    );
 
     if terminal_state && !SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
         println!("Dashboard remains available for the final status. Press CTRL+C to exit.");
@@ -544,6 +455,7 @@ fn resume_from_found_key(
         );
         std::process::exit(1);
     });
+    send_restart_reminder(found_path.parent());
     init_claim_service(&shared_state, found_path);
     println!("Dashboard remains available for the recovered claim. Press CTRL+C to exit.");
     while !SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
@@ -571,12 +483,25 @@ fn wait_for_hit_persistence(mut hit: VerifiedHit, shared_state: &SharedSolverSta
                     storage_pending: false,
                 });
                 *shared_state.last_error.lock().unwrap() = None;
-                println!("Verified hit saved locally to {filename} (mode 0600).");
+                puzzle71_solver::safe_println!(
+                    "Verified hit saved locally to {filename} (mode 0600)."
+                );
+                if let Some(alerter) = ALERTER.get() {
+                    let _ = alerter.hit_saved();
+                }
                 return path;
             }
             Err(error) => {
+                if last_reported_error.is_none()
+                    && let Some(alerter) = ALERTER.get()
+                {
+                    // Only the first failure alerts; the retry loop below is unchanged.
+                    let _ = alerter.hit_persist_failing();
+                }
                 if last_reported_error.as_ref() != Some(&error) {
-                    eprintln!("Verified hit retained; secure storage will retry: {error}");
+                    puzzle71_solver::safe_eprintln!(
+                        "Verified hit retained; secure storage will retry: {error}"
+                    );
                     last_reported_error = Some(error.clone());
                 }
                 *shared_state.last_error.lock().unwrap() = Some(error);
@@ -600,6 +525,7 @@ fn resume_from_staged_hit(web_host: &str, web_port: u16, hit: VerifiedHit) {
         eprintln!("Cannot start recovered-hit dashboard: {error}");
         std::process::exit(1);
     });
+    send_restart_reminder(None);
     let path = wait_for_hit_persistence(hit, &shared_state);
     if !SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
         init_claim_service(&shared_state, path);
@@ -688,9 +614,175 @@ fn acquire_search_lock(
 }
 
 fn set_fatal_error(shared_state: &SharedSolverState, error: String) {
-    eprintln!("CRITICAL: {}", error);
+    puzzle71_solver::safe_eprintln!("CRITICAL: {}", error);
     shared_state.is_running.store(false, Ordering::SeqCst);
     *shared_state.last_error.lock().unwrap() = Some(error);
+    if let Some(alerter) = ALERTER.get() {
+        // At most one alert per process; the text never contains the error.
+        let _ = alerter.search_halted();
+    }
+}
+
+type TelegramAlerter = Alerter<TelegramNotifier<CurlTransport>>;
+static ALERTER: OnceLock<TelegramAlerter> = OnceLock::new();
+
+/// Arms the secret-free Telegram alerts. A missing or invalid configuration is a loud
+/// warning, never an abort: the alerts retry on every event and pick up a repaired file.
+fn init_alerter() {
+    let notifier = TelegramNotifier::new(CurlTransport, telegram_config_path());
+    match notifier.check_config() {
+        Ok(()) => println!("Telegram alerts armed (hit, hit storage failure, search halted)."),
+        Err(error) => eprintln!(
+            "WARNING: Telegram alerts are NOT armed ({error}); hits and halts will go unreported \
+             until {} is valid.",
+            telegram_config_path().display()
+        ),
+    }
+    let _ = ALERTER.set(Alerter::new(notifier, default_retry_schedule()));
+}
+
+/// Reminder after a restart with an existing hit, at most one per six hours, remembered in a
+/// small 0600 file next to FOUND_KEY so a launchd restart loop cannot flood the chat.
+fn send_restart_reminder(dir: Option<&Path>) {
+    let Some(alerter) = ALERTER.get() else {
+        return;
+    };
+    let dir = dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let _ = alerter.hit_reminder(&dir.join(REMINDER_MARKER_FILENAME), now);
+}
+
+/// Pause handling, power profile, metrics and periodic checkpoints around each dispatch.
+struct MainHooks<'a> {
+    shared_state: &'a SharedSolverState,
+    governor: &'a mut PowerGovernor,
+    checkpoint: &'a mut CheckpointStore,
+    total_keys_session: &'a mut u128,
+    active_runtime_session: &'a mut Duration,
+    runtime_before_session: f64,
+    last_save_instant: &'a mut Instant,
+    pause_checkpoint_saved: &'a mut bool,
+    requested_mode: PowerMode,
+    cycle_started: Instant,
+}
+
+impl BlockHooks for MainHooks<'_> {
+    fn next_shape(&mut self) -> NextShape {
+        loop {
+            if SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
+                return NextShape::Shutdown;
+            }
+            if !self.shared_state.is_running.load(Ordering::SeqCst) {
+                *self.shared_state.current_keys_per_sec.lock().unwrap() = 0.0;
+                if !*self.pause_checkpoint_saved {
+                    if let Err(error) = persist_checkpoint(
+                        self.checkpoint,
+                        self.runtime_before_session,
+                        *self.active_runtime_session,
+                        self.shared_state,
+                    ) {
+                        return NextShape::Fatal(error);
+                    }
+                    *self.pause_checkpoint_saved = true;
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            *self.pause_checkpoint_saved = false;
+
+            self.requested_mode = *self.shared_state.mode.lock().unwrap();
+            self.governor.set_mode(self.requested_mode);
+            let profile = dispatch_profile(self.requested_mode);
+            self.cycle_started = Instant::now();
+            return NextShape::Shape(DispatchShape {
+                steps: profile.steps,
+                batch_keys: profile.batch_keys(),
+            });
+        }
+    }
+
+    fn sub_range_done(&mut self, sub_keys: u128, gpu_duration: Duration) -> Result<(), String> {
+        let shared_state = self.shared_state;
+        *self.total_keys_session += sub_keys;
+
+        let metrics = self.governor.update();
+        let throttle_sleep = self.governor.required_idle_duration(gpu_duration);
+        let throttle_started = Instant::now();
+        if throttle_sleep > Duration::ZERO {
+            thread::sleep(throttle_sleep);
+        }
+        let actual_throttle_sleep = throttle_started.elapsed();
+
+        let cycle_elapsed = self.cycle_started.elapsed();
+        *self.active_runtime_session += cycle_elapsed;
+        let current_rate = sub_keys as f64 / cycle_elapsed.as_secs_f64().max(0.001);
+        let avg_rate =
+            *self.total_keys_session as f64 / self.active_runtime_session.as_secs_f64().max(0.001);
+
+        *shared_state.current_keys_per_sec.lock().unwrap() = current_rate;
+        *shared_state.avg_keys_per_sec.lock().unwrap() = avg_rate;
+        *shared_state.estimated_package_power_watts.lock().unwrap() = metrics.package_power_watts;
+        *shared_state.estimated_soc_temp_celsius.lock().unwrap() = metrics.soc_temp_celsius;
+        *shared_state.process_cpu_load_pct.lock().unwrap() = metrics.cpu_load_pct;
+        *shared_state.runtime_secs.lock().unwrap() =
+            self.runtime_before_session + self.active_runtime_session.as_secs_f64();
+        shared_state.publish_governor_duty(self.requested_mode, self.governor.target_duty_cycle());
+        *shared_state.last_gpu_active_ms.lock().unwrap() = gpu_duration.as_secs_f64() * 1000.0;
+        *shared_state.last_throttle_sleep_ms.lock().unwrap() =
+            actual_throttle_sleep.as_secs_f64() * 1000.0;
+
+        if self.last_save_instant.elapsed() >= Duration::from_secs(10) {
+            persist_checkpoint(
+                self.checkpoint,
+                self.runtime_before_session,
+                *self.active_runtime_session,
+                shared_state,
+            )?;
+            *self.last_save_instant = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+/// Production side of the end-of-search sequence.
+struct MainFinalize<'a> {
+    shared_state: &'a SharedSolverState,
+    checkpoint: &'a mut CheckpointStore,
+    runtime_before_session: f64,
+    active_runtime_session: Duration,
+}
+
+impl FinalizeOps for MainFinalize<'_> {
+    fn persist_hit(&mut self, hit: VerifiedHit) -> PathBuf {
+        wait_for_hit_persistence(hit, self.shared_state)
+    }
+
+    fn persist_checkpoint(&mut self) -> bool {
+        match persist_checkpoint(
+            self.checkpoint,
+            self.runtime_before_session,
+            self.active_runtime_session,
+            self.shared_state,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                set_fatal_error(self.shared_state, error);
+                false
+            }
+        }
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        SHUTDOWN_SIGNAL.load(Ordering::SeqCst)
+    }
+
+    fn start_claim(&mut self, found_key_path: PathBuf) {
+        init_claim_service(self.shared_state, found_key_path);
+    }
 }
 
 static SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);

@@ -1,5 +1,8 @@
-//! Telegram hit alert. The bot token is read from a 0600 config file at send time and never
+//! Telegram alerts. The bot token is read from a 0600 config file at send time and never
 //! stored on the notifier.
+//!
+//! The solver sends only the fixed texts of [`FixedAlert`]: no key, code, address, transaction,
+//! path or error text ever enters an alert.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -15,6 +18,39 @@ use crate::claim::net::http::Transport;
 
 const TIMEOUT_SECS: u64 = 30;
 const TEST_ALERT_TEXT: &str = "PUZZLE #71 – Alarmtest, kein Treffer";
+
+/// Verified hit is durably stored.
+pub const ALERT_HIT_SAVED: &str =
+    "PUZZLE #71: verifizierter Treffer lokal gespeichert. Dashboard am Mini öffnen.";
+/// Verified hit exists but storing it failed (first failure; retries continue silently).
+pub const ALERT_HIT_PERSIST_FAILING: &str =
+    "PUZZLE #71: verifizierter Treffer, Speichern scheitert. Sofort Mini prüfen.";
+/// The search stopped because of a fatal error.
+pub const ALERT_SEARCH_HALTED: &str = "PUZZLE #71: Suche angehalten (Fehler). Log am Mini prüfen.";
+/// Restart with an already existing verified hit (throttled by the caller).
+pub const ALERT_HIT_REMINDER: &str =
+    "PUZZLE #71: Neustart mit vorhandenem verifiziertem Treffer. Dashboard am Mini öffnen.";
+
+/// The complete set of texts the solver may send. Each text is a constant and carries no
+/// secret, address, path or error detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedAlert {
+    HitSaved,
+    HitPersistFailing,
+    SearchHalted,
+    HitReminder,
+}
+
+impl FixedAlert {
+    pub const fn text(self) -> &'static str {
+        match self {
+            FixedAlert::HitSaved => ALERT_HIT_SAVED,
+            FixedAlert::HitPersistFailing => ALERT_HIT_PERSIST_FAILING,
+            FixedAlert::SearchHalted => ALERT_SEARCH_HALTED,
+            FixedAlert::HitReminder => ALERT_HIT_REMINDER,
+        }
+    }
+}
 
 /// Sends the one-time claim code to the owner. Implementations must never include the key,
 /// public key, or transaction.
@@ -40,45 +76,48 @@ impl<T: Transport> TelegramNotifier<T> {
         self.send_text(TEST_ALERT_TEXT.to_string())
     }
 
-    fn send_text(&self, mut text: String) -> Result<(), NetError> {
-        let metadata = match std::fs::metadata(&self.config_path) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                zero_string(&mut text);
-                return Err(NetError::ConfigFormat);
-            }
-        };
+    /// Sends one of the fixed, secret-free alert texts.
+    pub fn send_fixed(&self, alert: FixedAlert) -> Result<(), NetError> {
+        self.send_text(alert.text().to_string())
+    }
+
+    /// Checks that the config file exists, is owner-only and well-formed, without any network
+    /// access. Used once at start to warn when alerts cannot be delivered.
+    pub fn check_config(&self) -> Result<(), NetError> {
+        let mut config = self.load_config()?;
+        zero_config(&mut config);
+        Ok(())
+    }
+
+    fn load_config(&self) -> Result<TelegramConfigFile, NetError> {
+        let metadata = std::fs::metadata(&self.config_path).map_err(|_| NetError::ConfigFormat)?;
         let mode = metadata.permissions().mode() & 0o777;
         if mode != 0o600 {
-            zero_string(&mut text);
             return Err(NetError::ConfigPermissions);
         }
-
-        let content = match std::fs::read_to_string(&self.config_path) {
-            Ok(content) => content,
-            Err(_) => {
-                zero_string(&mut text);
-                return Err(NetError::ConfigFormat);
-            }
-        };
+        let content =
+            std::fs::read_to_string(&self.config_path).map_err(|_| NetError::ConfigFormat)?;
         let parsed = serde_json::from_str::<TelegramConfigFile>(&content);
         let mut content_bytes = content.into_bytes();
         secure_zero(&mut content_bytes);
-        let mut config = match parsed {
-            Ok(config) => config,
-            Err(_) => {
-                zero_string(&mut text);
-                return Err(NetError::ConfigFormat);
-            }
-        };
-
+        let mut config = parsed.map_err(|_| NetError::ConfigFormat)?;
         if !allowlist::is_bot_token(&config.bot_token)
             || !allowlist::is_private_chat_id(&config.chat_id)
         {
             zero_config(&mut config);
-            zero_string(&mut text);
             return Err(NetError::ConfigFormat);
         }
+        Ok(config)
+    }
+
+    fn send_text(&self, mut text: String) -> Result<(), NetError> {
+        let mut config = match self.load_config() {
+            Ok(config) => config,
+            Err(error) => {
+                zero_string(&mut text);
+                return Err(error);
+            }
+        };
 
         let mut url = format!(
             "https://api.telegram.org/bot{}/sendMessage",
@@ -173,7 +212,10 @@ fn zero_config(config: &mut TelegramConfigFile) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Notifier, SendMessageBody, TEST_ALERT_TEXT, TelegramNotifier, alert_text};
+    use super::{
+        ALERT_HIT_PERSIST_FAILING, ALERT_HIT_REMINDER, ALERT_HIT_SAVED, ALERT_SEARCH_HALTED,
+        FixedAlert, Notifier, SendMessageBody, TEST_ALERT_TEXT, TelegramNotifier, alert_text,
+    };
     use crate::claim::code::ClaimCode;
     use crate::claim::net::allowlist::Method;
     use crate::claim::net::error::NetError;
@@ -452,6 +494,151 @@ mod tests {
         assert_eq!(err, NetError::ConfigPermissions);
         assert!(recorded.borrow().is_empty());
         fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    const ALL_ALERTS: [(FixedAlert, &str); 4] = [
+        (
+            FixedAlert::HitSaved,
+            "PUZZLE #71: verifizierter Treffer lokal gespeichert. Dashboard am Mini öffnen.",
+        ),
+        (
+            FixedAlert::HitPersistFailing,
+            "PUZZLE #71: verifizierter Treffer, Speichern scheitert. Sofort Mini prüfen.",
+        ),
+        (
+            FixedAlert::SearchHalted,
+            "PUZZLE #71: Suche angehalten (Fehler). Log am Mini prüfen.",
+        ),
+        (
+            FixedAlert::HitReminder,
+            "PUZZLE #71: Neustart mit vorhandenem verifiziertem Treffer. Dashboard am Mini öffnen.",
+        ),
+    ];
+
+    #[test]
+    fn every_fixed_alert_posts_its_exact_text_exactly_once() {
+        for (alert, expected) in ALL_ALERTS {
+            let dir = temp_dir();
+            let path = dir.join("telegram.json");
+            write_config(
+                &path,
+                0o600,
+                &format!(r#"{{"botToken":"{FAKE_TOKEN}","chatId":"{CHAT_ID}"}}"#),
+            );
+            let recorded = Rc::new(RefCell::new(Vec::new()));
+            let notifier = TelegramNotifier::new(ok_transport(Rc::clone(&recorded)), path.clone());
+            notifier.send_fixed(alert).expect("send");
+            let posts = recorded.borrow();
+            assert_eq!(posts.len(), 1, "{alert:?}");
+            assert_eq!(
+                posts[0].0,
+                format!("https://api.telegram.org/bot{FAKE_TOKEN}/sendMessage")
+            );
+            let body: serde_json::Value = serde_json::from_str(&posts[0].1).expect("json");
+            assert_eq!(body["chat_id"].as_str(), Some(CHAT_ID));
+            assert_eq!(body["text"].as_str(), Some(expected), "{alert:?}");
+            assert_eq!(alert.text(), expected);
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+        assert_eq!(ALERT_HIT_SAVED, ALL_ALERTS[0].1);
+        assert_eq!(ALERT_HIT_PERSIST_FAILING, ALL_ALERTS[1].1);
+        assert_eq!(ALERT_SEARCH_HALTED, ALL_ALERTS[2].1);
+        assert_eq!(ALERT_HIT_REMINDER, ALL_ALERTS[3].1);
+    }
+
+    #[test]
+    fn fixed_alert_texts_contain_no_key_address_or_claim_material() {
+        use crate::puzzle_config::{RANGE_MIN, TARGET_ADDRESS};
+        let range_min_hex = format!("{RANGE_MIN:x}");
+        for (alert, _) in ALL_ALERTS {
+            let text = alert.text();
+            assert!(!text.contains(TARGET_ADDRESS), "{text}");
+            assert!(!text.contains("0x"), "{text}");
+            assert!(!text.contains(&range_min_hex), "{text}");
+            assert!(!text.contains("Claim-Code"), "{text}");
+            assert!(!text.contains("FOUND_KEY"), "{text}");
+            assert!(!text.contains('/'), "{text}");
+            // No run of 16 or more hex digits (a key, hash or txid would have one).
+            let mut run = 0;
+            for ch in text.chars() {
+                if ch.is_ascii_hexdigit() {
+                    run += 1;
+                    assert!(run < 16, "{text}");
+                } else {
+                    run = 0;
+                }
+            }
+            // No base58-looking address of 26 or more alphanumeric characters.
+            for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+                assert!(word.len() < 26, "{text}");
+            }
+        }
+    }
+
+    struct FailingTransport;
+    impl Transport for FailingTransport {
+        fn execute(
+            &self,
+            _method: Method,
+            _url: &str,
+            _json_body: Option<&str>,
+            _timeout_secs: u64,
+        ) -> Result<HttpResponse, NetError> {
+            Err(NetError::BadResponse)
+        }
+    }
+
+    #[test]
+    fn transport_failure_is_reported_without_panic() {
+        let dir = temp_dir();
+        let path = dir.join("telegram.json");
+        write_config(
+            &path,
+            0o600,
+            &format!(r#"{{"botToken":"{FAKE_TOKEN}","chatId":"{CHAT_ID}"}}"#),
+        );
+        let notifier = TelegramNotifier::new(FailingTransport, path.clone());
+        assert_eq!(
+            notifier.send_fixed(FixedAlert::HitSaved),
+            Err(NetError::BadResponse)
+        );
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn check_config_accepts_valid_and_rejects_missing_loose_or_malformed() {
+        let dir = temp_dir();
+        let good = dir.join("good.json");
+        write_config(
+            &good,
+            0o600,
+            &format!(r#"{{"botToken":"{FAKE_TOKEN}","chatId":"{CHAT_ID}"}}"#),
+        );
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let notifier = TelegramNotifier::new(ok_transport(Rc::clone(&recorded)), good.clone());
+        assert_eq!(notifier.check_config(), Ok(()));
+        assert!(recorded.borrow().is_empty(), "check must not send");
+
+        let loose = dir.join("loose.json");
+        write_config(&loose, 0o644, "{}");
+        let notifier = TelegramNotifier::new(ok_transport(Rc::clone(&recorded)), loose.clone());
+        assert_eq!(notifier.check_config(), Err(NetError::ConfigPermissions));
+
+        let broken = dir.join("broken.json");
+        write_config(&broken, 0o600, "{nope");
+        let notifier = TelegramNotifier::new(ok_transport(Rc::clone(&recorded)), broken.clone());
+        assert_eq!(notifier.check_config(), Err(NetError::ConfigFormat));
+
+        let missing = dir.join("missing.json");
+        let notifier = TelegramNotifier::new(ok_transport(Rc::clone(&recorded)), missing);
+        assert_eq!(notifier.check_config(), Err(NetError::ConfigFormat));
+
+        for file in [good, loose, broken] {
+            fs::remove_file(file).unwrap();
+        }
         fs::remove_dir(dir).unwrap();
     }
 }

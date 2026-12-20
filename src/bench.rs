@@ -232,6 +232,7 @@ mod tests {
                 Ok(DispatchOutcome {
                     found_key: None,
                     gpu_duration: Duration::from_millis(1),
+                    completed: true,
                 })
             })
             .unwrap();
@@ -246,6 +247,7 @@ mod tests {
             Ok(DispatchOutcome {
                 found_key: Some(RANGE_MIN),
                 gpu_duration: Duration::ZERO,
+                completed: true,
             })
         });
         assert!(result.is_err());
