@@ -24,9 +24,16 @@ let claimServerBusy = false;
 let claimRevision = 0;
 let claimAwaitingOutcome = false;
 let claimAwaitingPolls = 0;
+let lastValidStatusAt = null;
+let resultView = null;
+
+const STATUS_TIMEOUT_MS = 5000;
+const OFFLINE_THRESHOLD = 3;
 
 const CLAIM_INFLIGHT_TEXT = "Vorgang läuft noch – Status wird abgefragt";
 const CLAIM_UNKNOWN_TEXT = "Ergebnis unklar – Status prüfen und die Adresse vor einem weiteren Sendeversuch erneut prüfen";
+const CLAIM_UNREADABLE_TEXT = "Antwort unlesbar – Status wird geprüft, nicht erneut senden";
+const CLAIM_MISMATCH_TEXT = "Antwort unvollständig oder abweichend von der Vorschau – Status wird geprüft, nicht erneut senden";
 const CLAIM_ERROR_TEXT = {
   invalid_address: "Ungültige Bitcoin-Adresse",
   wrong_network: "Adresse gehört nicht zum Bitcoin-Netz",
@@ -109,42 +116,88 @@ function scheduleStatusPoll(delay = 750) {
 }
 
 async function fetchJson(url, options = {}) {
+  const { timeoutMs, ...fetchOptions } = options;
+  const controller = timeoutMs ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
   let response;
+  let text;
   try {
     response = await fetch(url, {
       cache: "no-store",
-      ...options,
+      ...fetchOptions,
+      ...(controller ? { signal: controller.signal } : {}),
       headers: {
         Accept: "application/json",
-        ...(options.headers || {}),
+        ...(fetchOptions.headers || {}),
       },
     });
+    text = await response.text();
   } catch (error) {
     error.networkFailure = true;
     throw error;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
   }
-  const data = await response.json().catch(() => ({}));
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {
+    data = undefined;
+  }
   if (!response.ok) {
-    const error = new Error(data.error || `HTTP ${response.status}`);
-    error.code = data.error;
-    error.txid = data.txid;
+    const body = isPlainObject(data) ? data : {};
+    const error = new Error(body.error || `HTTP ${response.status}`);
+    error.code = body.error;
+    error.txid = body.txid;
+    throw error;
+  }
+  if (!isPlainObject(data)) {
+    // A 2xx without a readable JSON object is never a success: the server may
+    // have acted, so callers must not retry a write on their own.
+    const error = new Error("Antwort unlesbar");
+    error.unclear = CLAIM_UNREADABLE_TEXT;
     throw error;
   }
   return data;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function claimConnectionLost() {
+  return consecutivePollFailures >= OFFLINE_THRESHOLD;
+}
+
+function connectionNote() {
+  const stand = lastValidStatusAt === null ? "kein gültiger Stand" : `Stand von ${new Date(lastValidStatusAt).toLocaleTimeString("de-DE")}`;
+  return `Verbindung getrennt – ${stand}`;
+}
+
+function refreshClaimConnection() {
+  setTextIfChanged(byId("claim-connection-notice"), claimConnectionLost() ? connectionNote() : "");
+  paintResultStatus();
+  syncClaimButtons();
+}
+
 async function fetchStatus() {
   const revision = claimRevision;
   try {
-    const data = await fetchJson("/api/status");
-    consecutivePollFailures = 0;
+    const data = await fetchJson("/api/status", { timeoutMs: STATUS_TIMEOUT_MS });
+    if (!isPlainObject(data)) throw new Error("Statusantwort ungültig");
     updateUI(data, revision);
+    const wasLost = claimConnectionLost();
+    consecutivePollFailures = 0;
+    lastValidStatusAt = Date.now();
+    if (wasLost) addLog("[VERBINDUNG] Status wieder erreichbar.", "info");
+    refreshClaimConnection();
   } catch (error) {
     consecutivePollFailures += 1;
-    if (consecutivePollFailures === 3) {
+    if (consecutivePollFailures === OFFLINE_THRESHOLD) {
       setStatus("offline", "VERBINDUNG GETRENNT");
       addLog(`[VERBINDUNG] Status nicht erreichbar: ${error.message}`, "warn");
     }
+    if (claimConnectionLost()) refreshClaimConnection();
   } finally {
     scheduleStatusPoll();
   }
@@ -282,7 +335,11 @@ function measuredDuty(data) {
 }
 
 function renderHit(hit) {
-  if (!hit) return;
+  if (!hit) {
+    byId("hit-alert").classList.add("hidden");
+    lastHitTimestamp = null;
+    return;
+  }
   const pending = Boolean(hit.storage_pending);
   byId("hit-alert").classList.remove("hidden");
   setTextIfChanged(byId("hit-title"), pending
@@ -391,6 +448,7 @@ function renderClaim(claim, hit, claimBusy, statusDetails = null) {
   claimServerBusy = Boolean(claimBusy);
   if (!hit || hit.storage_pending || (claim == null && !claimServerBusy && !claimPending)) {
     byId("claim-panel").classList.add("hidden");
+    resultView = null;
     invalidatePreview();
     syncClaimButtons();
     return;
@@ -401,6 +459,7 @@ function renderClaim(claim, hit, claimBusy, statusDetails = null) {
     setHidden("claim-step-summary", true);
     setHidden("claim-step-confirm", true);
     setHidden("claim-step-result", true);
+    resultView = null;
     invalidatePreview();
     syncClaimButtons();
     return;
@@ -432,26 +491,16 @@ function renderClaim(claim, hit, claimBusy, statusDetails = null) {
   setTextIfChanged(byId("claim-result-txid"), displayedTxid);
   setHidden("claim-result-txid-row", !displayedTxid);
   let resultDetail = "";
+  resultView = { phase, blockHeight: fields.block_height, providerUnavailable };
+  paintResultStatus();
   if (phase === "Submitted") {
-    setTextIfChanged(status, providerUnavailable
-      ? "Eingereicht · Statusabfragen nicht erreichbar"
-      : "Eingereicht");
     resultDetail = "Die Einreichung ist noch keine Blockbestätigung. Der Status wird weiter geprüft.";
     if (fields.txid && fields.txid !== lastClaimTxidLogged) {
       lastClaimTxidLogged = fields.txid;
       addLog(`[CLAIM] Eingereicht: ${fields.txid}`, "success");
     }
-  } else if (phase === "Confirmed") {
-    setTextIfChanged(status, statusDetails?.unavailable
-      ? `Zuletzt bekannt: bestätigt in Block ${fields.block_height} · Statusabfragen nicht erreichbar`
-      : `Bestätigt in Block ${fields.block_height}`);
   } else if (phase === "Failed") {
-    setTextIfChanged(status, providerUnavailable
-      ? "Einreichung prüfen · Statusabfragen nicht erreichbar"
-      : "Einreichung prüfen");
     resultDetail = CLAIM_FAILED_TEXT[fields.reason] || claimErrorText(fields.reason);
-  } else {
-    setTextIfChanged(status, "");
   }
   setClassIfChanged(status, `claim-result-status ${phase === "Submitted" ? "claim-status-submitted" : phase === "Confirmed" ? "claim-status-confirmed" : phase === "Failed" ? "claim-status-failed" : ""}${providerUnavailable ? " claim-status-stale" : ""}`);
   if (["Submitted", "Confirmed", "Failed"].includes(phase) && statusDetails && typeof statusDetails === "object") {
@@ -468,11 +517,29 @@ function renderClaim(claim, hit, claimBusy, statusDetails = null) {
   syncClaimButtons();
 }
 
+function paintResultStatus() {
+  if (!resultView) return;
+  const { phase, blockHeight, providerUnavailable } = resultView;
+  let text = "";
+  if (phase === "Submitted") {
+    text = providerUnavailable ? "Eingereicht · Statusabfragen nicht erreichbar" : "Eingereicht";
+  } else if (phase === "Confirmed") {
+    text = providerUnavailable
+      ? `Zuletzt bekannt: bestätigt in Block ${blockHeight} · Statusabfragen nicht erreichbar`
+      : `Bestätigt in Block ${blockHeight}`;
+  } else if (phase === "Failed") {
+    text = providerUnavailable ? "Einreichung prüfen · Statusabfragen nicht erreichbar" : "Einreichung prüfen";
+  }
+  if (text && claimConnectionLost()) text += ` · ${connectionNote()}`;
+  setTextIfChanged(byId("claim-result-status"), text);
+}
+
 function syncClaimButtons() {
   const blocked = claimPending || claimServerBusy || claimStoragePending;
-  byId("btn-claim-prepare").disabled = blocked;
+  const offline = claimConnectionLost();
+  byId("btn-claim-prepare").disabled = blocked || offline;
   byId("claim-destination").disabled = blocked;
-  byId("btn-claim-confirm").disabled = blocked || !preparedRenderValid || !lastPreparedTxid || destinationEditedAfterPrepare();
+  byId("btn-claim-confirm").disabled = blocked || offline || !preparedRenderValid || !lastPreparedTxid || destinationEditedAfterPrepare();
   setTextIfChanged(byId("claim-destination-mismatch"), preparedDestination && preparedEdited
     ? "Adresse geändert – alte Vorschau verworfen. Bitte erneut prüfen."
     : "");
@@ -489,7 +556,7 @@ function hintDestination() {
 }
 
 async function withClaimAction(kind, action, errorTarget) {
-  if (claimPending || claimServerBusy || claimStoragePending) return;
+  if (claimPending || claimServerBusy || claimStoragePending || claimConnectionLost()) return;
   claimPending = true;
   claimBusyKind = kind;
   claimRevision += 1;
@@ -498,10 +565,10 @@ async function withClaimAction(kind, action, errorTarget) {
     await action();
   } catch (error) {
     preparedRenderValid = false;
-    if (error.networkFailure) {
+    if (error.networkFailure || error.unclear) {
       claimAwaitingOutcome = true;
       claimAwaitingPolls = 0;
-      byId(errorTarget).textContent = CLAIM_INFLIGHT_TEXT;
+      byId(errorTarget).textContent = error.unclear || CLAIM_INFLIGHT_TEXT;
     } else {
       byId(errorTarget).textContent = claimErrorText(error.code || error.message);
     }
@@ -522,7 +589,7 @@ function clearClaimActionErrors() {
 }
 
 function prepareClaim() {
-  if (claimPending || claimServerBusy || claimStoragePending) return;
+  if (claimPending || claimServerBusy || claimStoragePending || claimConnectionLost()) return;
   clearClaimActionErrors();
   const destination = byId("claim-destination").value.trim();
   invalidatePreview();
@@ -540,7 +607,7 @@ function prepareClaim() {
 }
 
 function confirmClaim() {
-  if (!preparedRenderValid || !lastPreparedTxid || destinationEditedAfterPrepare() || claimPending || claimServerBusy || claimStoragePending) return;
+  if (!preparedRenderValid || !lastPreparedTxid || destinationEditedAfterPrepare() || claimPending || claimServerBusy || claimStoragePending || claimConnectionLost()) return;
   clearClaimActionErrors();
   const destination = preparedDestination;
   const prepared_txid = lastPreparedTxid;
@@ -549,6 +616,11 @@ function confirmClaim() {
     const result = await fetchJson("/api/claim/confirm", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ destination, prepared_txid }),
     });
+    if (typeof result.txid !== "string" || result.txid !== prepared_txid) {
+      const mismatch = new Error("claim_response_mismatch");
+      mismatch.unclear = CLAIM_MISMATCH_TEXT;
+      throw mismatch;
+    }
     renderClaim({ Submitted: { txid: result.txid } }, { storage_pending: false }, false);
   }, "claim-confirm-error");
 }

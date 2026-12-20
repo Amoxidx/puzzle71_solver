@@ -1,3 +1,5 @@
+#[macro_use]
+pub mod safe_io;
 pub mod bench;
 pub mod claim;
 pub mod cli;

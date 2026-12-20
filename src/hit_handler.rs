@@ -323,28 +323,90 @@ pub fn verify_candidate(key: u128) -> Result<VerifiedHit, String> {
     verify_for_target(key, TARGET_ADDRESS, TARGET_HASH160, RANGE_MIN..=RANGE_MAX)
 }
 
-fn verify_for_target(
+/// HASH160 of the compressed public key as derived by the reference library libsecp256k1
+/// (through the `bitcoin` crate), independent of this project's own CPU cryptography.
+/// `None` for scalars libsecp256k1 rejects.
+pub(crate) fn reference_hash160(key: u128) -> Option<[u8; 20]> {
+    use bitcoin::hashes::Hash;
+    let mut scalar = [0u8; 32];
+    scalar[16..].copy_from_slice(&key.to_be_bytes());
+    let secret = bitcoin::secp256k1::SecretKey::from_slice(&scalar);
+    secure_zero(&mut scalar);
+    let mut secret = secret.ok()?;
+    let public = secret.public_key(&bitcoin::secp256k1::Secp256k1::signing_only());
+    secret.non_secure_erase();
+    let mut serialized = public.serialize();
+    let hash = bitcoin::hashes::hash160::Hash::hash(&serialized).to_byte_array();
+    secure_zero(&mut serialized);
+    Some(hash)
+}
+
+pub(crate) fn verify_for_target(
     key: u128,
     expected_address: &str,
     expected_hash160: [u8; 20],
     range: RangeInclusive<u128>,
+) -> Result<VerifiedHit, String> {
+    verify_with(
+        key,
+        expected_address,
+        expected_hash160,
+        range,
+        |key| {
+            let (address, hash160, mut compressed_pubkey) = privkey_u128_to_address(key);
+            secure_zero(&mut compressed_pubkey);
+            (address, hash160)
+        },
+        reference_hash160,
+    )
+}
+
+/// A candidate is a hit when the reference library confirms the target. A disagreement with the
+/// project's own CPU cryptography is logged (never with key material). If only the own
+/// cryptography confirms, the candidate is rejected here; the caller secures it as evidence.
+fn verify_with(
+    key: u128,
+    expected_address: &str,
+    expected_hash160: [u8; 20],
+    range: RangeInclusive<u128>,
+    own: impl FnOnce(u128) -> (String, [u8; 20]),
+    reference: impl FnOnce(u128) -> Option<[u8; 20]>,
 ) -> Result<VerifiedHit, String> {
     if !range.contains(&key) {
         return Err(
             "CPU verification failed: candidate is outside the permitted range".to_string(),
         );
     }
-    let (address, hash160, mut compressed_pubkey) = privkey_u128_to_address(key);
-    secure_zero(&mut compressed_pubkey);
-    if hash160 != expected_hash160 || address != expected_address {
-        return Err(
-            "CPU verification failed: candidate does not match the configured target".to_string(),
-        );
+    let (address, own_hash160) = own(key);
+    let own_confirms = own_hash160 == expected_hash160 && address == expected_address;
+    let reference_confirms = reference(key) == Some(expected_hash160);
+    match (reference_confirms, own_confirms) {
+        (true, true) => {}
+        (true, false) => crate::safe_eprintln!(
+            "WARNING: own CPU cryptography disagrees with libsecp256k1, which confirms the target; \
+             accepting the reference result"
+        ),
+        (false, true) => {
+            crate::safe_eprintln!(
+                "WARNING: own CPU cryptography confirms a candidate that libsecp256k1 does not; \
+                 candidate is not accepted as a hit"
+            );
+            return Err(
+                "CPU verification failed: reference library (libsecp256k1) does not confirm the candidate"
+                    .to_string(),
+            );
+        }
+        (false, false) => {
+            return Err(
+                "CPU verification failed: candidate does not match the configured target"
+                    .to_string(),
+            );
+        }
     }
     Ok(VerifiedHit {
         key,
-        hash160,
-        bitcoin_address: address,
+        hash160: expected_hash160,
+        bitcoin_address: expected_address.to_string(),
         timestamp_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -355,6 +417,78 @@ fn verify_for_target(
         installed_path: None,
         recovered_content: None,
     })
+}
+
+/// Everything needed to re-examine an unconfirmed GPU candidate later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateEvidence {
+    pub block_index: u64,
+    pub sub_start: u128,
+    pub sub_keys: u128,
+    pub threads: usize,
+    pub steps: u32,
+    pub gpu_candidate: u128,
+}
+
+pub const EVIDENCE_FILE_PREFIX: &str = "CANDIDATE_EVIDENCE";
+static EVIDENCE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Secretly secures an unconfirmed GPU candidate: create-new, owner-only, file and directory
+/// fsync, a timestamped name so nothing is overwritten. The returned path and every error text
+/// are free of the candidate value.
+pub fn write_candidate_evidence(
+    dir: &Path,
+    evidence: &CandidateEvidence,
+) -> Result<PathBuf, String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut content = SensitiveText(
+        format!(
+            "UNCONFIRMED GPU CANDIDATE - CONFIDENTIAL, DO NOT UPLOAD OR SHARE\n\
+             PUZZLE NUMBER:      #{PUZZLE_NUMBER}\n\
+             TIMESTAMP (UNIX):   {timestamp}\n\
+             BLOCK INDEX:        {}\n\
+             SUB-RANGE START:    0x{:x}\n\
+             SUB-RANGE KEYS:     {}\n\
+             THREADS:            {}\n\
+             STEPS:              {}\n\
+             GPU CANDIDATE:      0x{:x}\n\
+             END EVIDENCE\n",
+            evidence.block_index,
+            evidence.sub_start,
+            evidence.sub_keys,
+            evidence.threads,
+            evidence.steps,
+            evidence.gpu_candidate,
+        )
+        .into_bytes(),
+    );
+    for _ in 0..100 {
+        let path = dir.join(format!(
+            "{EVIDENCE_FILE_PREFIX}.{timestamp}.{}.{}.txt",
+            std::process::id(),
+            EVIDENCE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Cannot create candidate evidence file: {error}")),
+        };
+        file.write_all(&content.0)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("Cannot write candidate evidence file: {error}"))?;
+        sync_directory(parent_dir(&path))?;
+        secure_zero(&mut content.0);
+        return Ok(path);
+    }
+    Err("Cannot allocate a candidate evidence filename".to_string())
 }
 
 /// Recover complete, secure staging files only after independent target/range verification.
@@ -1122,5 +1256,87 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn reference_library_derives_the_known_hash_and_rejects_zero() {
+        assert_eq!(reference_hash160(1), Some(HASH));
+        assert_eq!(reference_hash160(0), None);
+        assert_ne!(reference_hash160(2), Some(HASH));
+    }
+
+    fn own_for_key_one(key: u128) -> (String, [u8; 20]) {
+        let (address, hash, _) = privkey_u128_to_address(key);
+        (address, hash)
+    }
+
+    #[test]
+    fn reference_confirmation_accepts_even_when_own_crypto_disagrees() {
+        let lying_own = |_| ("1WrongAddress".to_string(), [9u8; 20]);
+        let hit = verify_with(1, ADDRESS, HASH, 1..=1, lying_own, reference_hash160);
+        assert_eq!(hit.unwrap().bitcoin_address(), ADDRESS);
+    }
+
+    #[test]
+    fn missing_reference_confirmation_rejects_a_candidate_own_crypto_accepts() {
+        let error = verify_with(1, ADDRESS, HASH, 1..=1, own_for_key_one, |_| {
+            Some([7u8; 20])
+        })
+        .unwrap_err();
+        assert!(error.contains("libsecp256k1"), "{error}");
+        let error = verify_with(1, ADDRESS, HASH, 1..=1, own_for_key_one, |_| None).unwrap_err();
+        assert!(error.contains("libsecp256k1"), "{error}");
+        // Neither confirms: plain mismatch.
+        let error = verify_with(1, ADDRESS, [3u8; 20], 1..=1, own_for_key_one, |_| {
+            Some(HASH)
+        })
+        .unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        // Range is still enforced before anything else.
+        assert!(
+            verify_with(1, ADDRESS, HASH, 2..=2, own_for_key_one, |k| {
+                reference_hash160(k)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn production_verification_still_rejects_an_arbitrary_in_range_key() {
+        assert!(verify_candidate(RANGE_MIN + 12_345).is_err());
+    }
+
+    #[test]
+    fn candidate_evidence_is_owner_only_unique_and_not_taken_for_a_hit_file() {
+        let dir = temp_dir("evidence");
+        let evidence = CandidateEvidence {
+            block_index: 77,
+            sub_start: 0x1234_5678,
+            sub_keys: 2_097_152,
+            threads: 2048,
+            steps: 1024,
+            gpu_candidate: 0xabcdef,
+        };
+        let first = write_candidate_evidence(&dir, &evidence).unwrap();
+        let second = write_candidate_evidence(&dir, &evidence).unwrap();
+        assert_ne!(first, second, "evidence files must never overwrite");
+        for path in [&first, &second] {
+            let meta = std::fs::metadata(path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(EVIDENCE_FILE_PREFIX), "{name}");
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("BLOCK INDEX:        77"), "{text}");
+            assert!(text.contains("SUB-RANGE START:    0x12345678"), "{text}");
+            assert!(text.contains("SUB-RANGE KEYS:     2097152"), "{text}");
+            assert!(text.contains("THREADS:            2048"), "{text}");
+            assert!(text.contains("STEPS:              1024"), "{text}");
+            assert!(text.contains("GPU CANDIDATE:      0xabcdef"), "{text}");
+        }
+        assert!(recover_staged_hit(&dir).unwrap().is_none());
+        // A failing write reports no candidate value.
+        let error = write_candidate_evidence(&dir.join("missing"), &evidence).unwrap_err();
+        assert!(!error.contains("abcdef"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

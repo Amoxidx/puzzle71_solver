@@ -1,7 +1,11 @@
+pub mod alert;
 pub mod block_progress;
+pub mod block_scan;
 pub mod checkpoint;
 pub mod duplicate_filter;
+pub mod finalize;
 pub mod profile;
 pub mod recheck;
+pub mod rescan;
 pub mod rng;
 pub mod store;
